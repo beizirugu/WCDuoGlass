@@ -35,10 +35,14 @@
 本工具往下面两个文件各插一条，让微信读到自己「被下发」了这个实验：
 
 ```
-<微信 Data 容器>/Library/Caches/<MD5(用户名)>/mmexpt/
+<微信 Data 容器>/Library/WechatPrivate/<MD5(用户名)>/mmexpt/
   exptappkey.cache    key -> exptId           ← 两个 map 都要写
   exptappitem.cache   exptId -> MMExptItem
 ```
+
+> 路径里的 `WechatPrivate` 来自微信的 `+[CUtility GetLibraryCachePath]` ——
+> 这个方法名字里带 Cache，实际用的是 `NSLibraryDirectory` 并追加 `/WechatPrivate`，
+> 所以**不在** `Library/Caches` 下。1.0.2 的设备日志实测确认了这一点。
 
 ### 关键实现：PBCoder 容器格式
 
@@ -132,6 +136,27 @@ xcodebuild -project WCDuoGlass.xcodeproj -scheme WCDuoGlass \
   并按微信的判定条件（exptId 非 0 / isReady / exptArgs 存在 / exptId 一致性）逐项核对。
 - **扫描** —— 只读，列出目标 key 在哪些缓存文件里出现。
 
+### mmexpt 目录定位（v1.0.2 改进）
+
+「定位实验目录」分两阶段，常见情况毫秒级返回：
+
+1. **Phase 0 直接定位** —— 按微信已知布局直接 `stat` 5 条候选路径，主路径是
+   `Library/WechatPrivate/<账号>/mmexpt`（`+[CUtility GetLibraryCachePath]` 实际落点），
+   其余为兼容兜底：`Library/WechatPrivate/mmexpt`、`Library/Caches/<账号>/mmexpt`、
+   `Library/Caches/mmexpt`、`Library/Caches/com.tencent.xin/<账号>/mmexpt`。
+   命中即返回，**完全不进入全树扫描**。日志会注明 `exptappkey.cache` / `exptappitem.cache` 是否在位。
+2. **全树 DFS 兜底** —— Phase 0 未命中时才走原有的优先级遍历
+   （`Library/WechatPrivate` 优先、重型媒体目录延后、总预算 2,000,000 条目 / 40 秒）。
+
+**日志诚实度修复**：以往在预算耗尽或超时时会写「整棵容器树里没有名为 mmexpt 的目录」，
+这是假阴性 —— 扫描没跑完，不能断定不存在。现在改为「扫描未完成，无法断定 mmexpt 不存在」，
+并提示直接定位的 5 条候选路径也未命中、建议冷启动微信后重试。
+只有「扫描完整跑完且直接定位也未命中」时，才会给出可信的「不存在」结论。
+
+> 背景：Issue #12 的根因是全树 DFS 在 `Documents/.../Img` 这类重型目录里耗尽预算，
+> 导致 `Library/WechatPrivate/<MD5>/mmexpt` 被漏掉。
+> 感谢 [@xianfei](https://github.com/xianfei) 的 PR #18（优先级排序 + 延后重型目录 + 预算提升）。
+
 ---
 
 ## 安全设计
@@ -154,10 +179,6 @@ xcodebuild -project WCDuoGlass.xcodeproj -scheme WCDuoGlass \
 - **退出登录会强制关闭**。`-[MicroMessengerAppDelegate closeMainFrameWithoutReset]` 会以
   `arg = 0` 调用同一方法，无条件把 `enabled` 置 `NO` 并重置 `initialized`。
   必须在**已登录状态**下冷启动才生效。
-- **搜索页 Duo 新样式开不了**。`clicfg_ios_websearch_duo_new_style` 的默认值本来就是 1，
-  但 `+[FTSWebSearchMgr isDuoNewStyleEnabled]` 第一关就是
-  `if (![WCUIConfig supportPhoneLandscapeUI]) return NO`，而那是纯 `[DeviceInfo isiPhoneDuo]`，
-  **没有任何实验 key 能绕过**。搜索栏玻璃布局依赖同一条件，同样开不了。
 - **`isLargeNavigationItem` 改不了**。它是派生值
   `isiPhoneDuo || (isiOS26plus && !isLiquidGlassRedesignEnabled)`，没有 setter，
   液态玻璃打开后自动变 `NO`。
